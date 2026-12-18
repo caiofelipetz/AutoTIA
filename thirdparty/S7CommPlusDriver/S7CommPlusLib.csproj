@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>S7CommPlusDriver</AssemblyName>
+    <RootNamespace>S7CommPlusDriver</RootNamespace>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);_WIN64</DefineConstants>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src\S7CommPlusDriver\**\*.cs" />
+    <Compile Include="src\Zlib.net\**\*.cs" Exclude="src\Zlib.net\AssemblyInfo.cs" />
+  </ItemGroup>
+</Project>

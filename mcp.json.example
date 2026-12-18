@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "tia-openness": {
+      "command": "C:\\path\\to\\AutoTIA\\tia.cmd",
+      "args": []
+    },
+    "plc-runtime": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/path/to/AutoTIA",
+        "run",
+        "plctap"
+      ],
+      "env": {
+        "PLCTAP_ALLOW_WRITE": "0",
+        "PLCTAP_REQUIRE_WRITE_CONFIRM": "1"
+      }
+    },
+    "simaticml-decoder": {
+      "command": "python3",
+      "args": [
+        "-m",
+        "simaticml_decoder.mcp_server"
+      ],
+      "env": {
+        "PYTHONPATH": "/path/to/AutoTIA/src"
+      }
+    }
+  }
+}

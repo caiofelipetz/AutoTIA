@@ -1,0 +1,65 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "autotia"
+version = "0.1.0"
+description = "AutoTIA: Siemens TIA Portal Openness + PLC Runtime (S7/OPC UA/Modbus/FINS/MELSEC) + SimaticML LAD/FBD Decoder"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=2.0",
+    "mcp>=2.0",
+    "pydantic>=2.0",
+    "pyyaml>=6.0",
+    "asyncua>=2.0",
+]
+
+[project.scripts]
+plctap = "plctap.server:main"
+simaticml-decode = "simaticml_decoder.cli:main"
+
+[project.optional-dependencies]
+eval = ["scapy>=2.5"]
+s7plus = ["s7commplus>=0.1"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "hypothesis>=6.100",
+    "ruff>=0.8",
+]
+e2e = [
+    "pymodbus>=3.9",
+    "python-snap7>=3.1",
+    "pymcprotocol>=0.3",
+    "fins>=1.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/plctap", "src/simaticml_decoder"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    ".venv/**",
+    ".pytest_cache/**",
+    "**/__pycache__/**",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+markers = [
+    "e2e: Cross-vendor PLC verification (requires --group e2e)",
+]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*" = ["E401", "E402"]
+"tests/plctap/e2e/*" = ["E402"]

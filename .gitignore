@@ -1,0 +1,45 @@
+# Whitelist: ignore everything by default
+*
+
+# Public root files (anchored with / so they don't match inside ignored folders)
+!/.gitignore
+!/LICENSE.txt
+!/README.md
+!/THIRD_PARTY_NOTICES.md
+!/mcp.json.example
+!/nuget.config
+!/pyproject.toml
+!/tia.cmd
+!/uv.lock
+
+# Public directories (anchored at root, allowing nested traversal only inside them)
+!/scripts/
+!/scripts/**/
+!/scripts/**
+!/src/
+!/src/**/
+!/src/**
+!/thirdparty/
+!/thirdparty/**/
+!/thirdparty/**
+
+# Exclude build, IDE, environment, and binary artifacts
+bin/
+bin-v*/
+obj/
+obj-v*/
+runtime/
+packages/
+.vs/
+.vscode/
+.venv/
+__pycache__/
+.pytest_cache/
+*.user
+*.suo
+*.log
+*.dmp
+*.pdb
+.env
+.env.*
+/src/TiaMcpServer/Schemas/

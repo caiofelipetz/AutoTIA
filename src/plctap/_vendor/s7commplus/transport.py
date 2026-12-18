@@ -1,0 +1,526 @@
+"""
+ISO on TCP connection management (RFC 1006).
+
+Implements TPKT (Transport Service on top of TCP) and COTP (Connection Oriented
+Transport Protocol) layers for S7 communication.
+"""
+
+import select
+import socket
+import struct
+import logging
+import time
+from enum import IntEnum
+from typing import Optional, Type, Union
+from types import TracebackType
+
+from .error import S7ConnectionError, S7TimeoutError
+
+
+def _configure_tcp_socket(sock: socket.socket) -> None:
+    """Disable Nagle's algorithm and enable TCP keepalive on a PLC connection.
+
+    S7 is request/response with complete PDUs, so Nagle buffering only adds
+    latency (confirmed 100-150ms savings on S7-1500). Keepalive is tuned so a
+    dead connection is detected in ~90s of idle rather than the OS default of
+    ~2 hours (Linux: 7200s idle + 9x75s probes). TCP_KEEPIDLE/TCP_KEEPINTVL
+    are available on Linux and macOS 10.15+.
+    """
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if hasattr(socket, "TCP_KEEPIDLE"):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60)
+    if hasattr(socket, "TCP_KEEPINTVL"):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+    if hasattr(socket, "TCP_KEEPCNT"):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+
+
+class TPDUSize(IntEnum):
+    """TPDU sizes per ISO 8073 / RFC 905.
+
+    The value is the exponent: actual size = 2^value bytes.
+    """
+
+    S_128 = 0x07
+    S_256 = 0x08
+    S_512 = 0x09
+    S_1024 = 0x0A
+    S_2048 = 0x0B
+    S_4096 = 0x0C
+    S_8192 = 0x0D
+
+
+logger = logging.getLogger(__name__)
+
+
+class ISOTCPConnection:
+    """
+    ISO on TCP connection implementation.
+
+    Handles the transport layer for S7 communication including:
+    - TCP socket management
+    - TPKT framing (RFC 1006)
+    - COTP connection setup and data transfer
+    - PDU size negotiation
+    """
+
+    # COTP PDU types
+    COTP_CR = 0xE0  # Connection Request
+    COTP_CC = 0xD0  # Connection Confirm
+    COTP_DR = 0x80  # Disconnect Request
+    COTP_DC = 0xC0  # Disconnect Confirm
+    COTP_DT = 0xF0  # Data Transfer
+    COTP_ED = 0x10  # Expedited Data
+    COTP_AK = 0x60  # Data Acknowledgment
+    COTP_EA = 0x20  # Expedited Acknowledgment
+    COTP_RJ = 0x50  # Reject
+    COTP_ER = 0x70  # Error
+
+    # COTP parameter codes (ISO 8073)
+    COTP_PARAM_PDU_SIZE = 0xC0
+    COTP_PARAM_CALLING_TSAP = 0xC1
+    COTP_PARAM_CALLED_TSAP = 0xC2
+
+    # S7 routing parameter codes
+    COTP_PARAM_SUBNET_ID = 0xC6
+    COTP_PARAM_ROUTING_TSAP = 0xC7
+
+    def __init__(
+        self,
+        host: str,
+        port: int = 102,
+        local_tsap: int = 0x0100,
+        remote_tsap: Union[int, bytes] = 0x0102,
+        tpdu_size: TPDUSize = TPDUSize.S_1024,
+    ):
+        """
+        Initialize ISO TCP connection.
+
+        Args:
+            host: Target PLC IP address
+            port: TCP port (default 102 for S7)
+            local_tsap: Local Transport Service Access Point
+            remote_tsap: Remote Transport Service Access Point (int for 2-byte TSAP,
+                         bytes for variable-length TSAP like b"SIMATIC-ROOT-HMI")
+            tpdu_size: TPDU size to request during COTP negotiation
+        """
+        self.host = host
+        self.port = port
+        self.local_tsap = local_tsap
+        self.remote_tsap = remote_tsap
+        self.tpdu_size = tpdu_size
+        self.socket: Optional[socket.socket] = None
+        self.connected = False
+        self.pdu_size = 240  # Default PDU size, negotiated during connection
+        self.timeout = 5.0  # Connect timeout in seconds (TCP connect and COTP handshake)
+        # Default bound in seconds for a send and for one received frame once
+        # connected; connect() sets it to the connect timeout.
+        self.request_timeout = 5.0
+
+        # Connection parameters
+        self.src_ref = 0x0001  # Source reference
+        self.dst_ref = 0x0000  # Destination reference (assigned by peer)
+
+    def connect(self, timeout: float = 5.0) -> None:
+        """
+        Establish ISO on TCP connection.
+
+        Args:
+            timeout: Connection timeout in seconds, bounding the TCP connect
+                and the COTP handshake together. It also becomes the
+                ``request_timeout`` until :meth:`set_request_timeout` changes it.
+        """
+        self.timeout = timeout
+        self.request_timeout = timeout
+        deadline = time.monotonic() + timeout
+
+        try:
+            # Step 1: TCP connection
+            self._tcp_connect()
+
+            # Step 2: ISO connection (COTP handshake), in what is left of the timeout
+            self._iso_connect(deadline)
+
+            self.connected = True
+            logger.info(f"Connected to {self.host}:{self.port}, PDU size: {self.pdu_size}")
+
+        except Exception as e:
+            self.disconnect()
+            if isinstance(e, (S7ConnectionError, S7TimeoutError)):
+                raise
+            else:
+                raise S7ConnectionError(f"Connection failed: {e}")
+
+    def set_request_timeout(self, timeout: float) -> None:
+        """Set the default bound in seconds for a send and for one received frame."""
+        self.request_timeout = timeout
+
+    def disconnect(self) -> None:
+        """Disconnect from S7 device."""
+        if self.socket:
+            try:
+                if self.connected:
+                    # Send COTP disconnect request
+                    self._send_cotp_disconnect()
+                self.socket.close()
+            except Exception:
+                pass  # Ignore errors during disconnect
+            finally:
+                self.socket = None
+                self.connected = False
+                logger.info(f"Disconnected from {self.host}:{self.port}")
+
+    def send_data(self, data: bytes) -> None:
+        """
+        Send data over ISO connection.
+
+        Args:
+            data: S7 PDU data to send
+        """
+        if not self.connected or self.socket is None:
+            raise S7ConnectionError("Not connected")
+
+        # Wrap data in COTP Data Transfer PDU
+        cotp_data = self._build_cotp_dt(data)
+
+        # Wrap in TPKT frame
+        tpkt_frame = self._build_tpkt(cotp_data)
+
+        # Send over TCP
+        try:
+            self.socket.settimeout(self.request_timeout)
+            self.socket.sendall(tpkt_frame)
+            logger.debug(f"Sent {len(tpkt_frame)} bytes: {tpkt_frame.hex(' ')}")
+        except socket.error as e:
+            self.connected = False
+            raise S7ConnectionError(f"Send failed: {e}")
+
+    def receive_data(self, timeout: Optional[float] = None, *, idle_ok: bool = False) -> bytes:
+        """
+        Receive data from ISO connection.
+
+        Args:
+            timeout: Seconds the whole frame may take, or ``None`` for
+                ``request_timeout``.
+            idle_ok: Whether this is a wait for an unsolicited frame. Such a
+                wait that runs out before any byte of the frame arrived raises
+                :class:`S7TimeoutError` and leaves the connection usable. Every
+                other timeout (a reply that is overdue, or a frame cut off
+                part-way) also closes the connection, because the stream
+                position is then unknown.
+
+        Returns:
+            S7 PDU data
+        """
+        if not self.connected:
+            raise S7ConnectionError("Not connected")
+
+        wait = self.request_timeout if timeout is None else timeout
+        deadline = time.monotonic() + wait
+        try:
+            if idle_ok and not self.data_available(max(wait, 0.0)):
+                # Nothing of the next frame was read: the stream is still in step.
+                raise S7TimeoutError("Receive timeout")
+
+            try:
+                # Receive TPKT header (4 bytes)
+                tpkt_header = self._recv_exact(4, deadline)
+
+                # Parse TPKT header
+                version, reserved, length = struct.unpack(">BBH", tpkt_header)
+
+                if version != 3:
+                    raise S7ConnectionError(f"Invalid TPKT version: {version}")
+
+                # Receive remaining data
+                remaining = length - 4
+                if length < 7:
+                    raise S7ConnectionError("Invalid TPKT length")
+
+                payload = self._recv_exact(remaining, deadline)
+            except S7TimeoutError:
+                # An overdue reply or a frame cut off part-way: the stream
+                # position is unknown, so the connection cannot be reused.
+                self.disconnect()
+                raise
+
+            # Parse COTP header and extract data
+            logger.debug(f"Received TPKT: version={version} length={length} payload ({len(payload)} bytes): {payload.hex(' ')}")
+            return self._parse_cotp_data(payload)
+
+        except socket.error as e:
+            self.connected = False
+            raise S7ConnectionError(f"Receive failed: {e}")
+
+    def _tcp_connect(self) -> None:
+        """Establish TCP connection."""
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _configure_tcp_socket(self.socket)
+        self.socket.settimeout(self.timeout)
+
+        try:
+            self.socket.connect((self.host, self.port))
+            logger.debug(f"TCP connected to {self.host}:{self.port}")
+        except socket.error as e:
+            raise S7ConnectionError(f"TCP connection failed: {e}")
+
+    def _iso_connect(self, deadline: Optional[float] = None) -> None:
+        """Establish ISO connection using COTP handshake, by ``deadline`` (``time.monotonic()``) if given."""
+        if self.socket is None:
+            raise S7ConnectionError("Socket not initialized")
+
+        # Send Connection Request
+        cr_pdu = self._build_cotp_cr()
+        tpkt_frame = self._build_tpkt(cr_pdu)
+
+        self.socket.sendall(tpkt_frame)
+        logger.debug("Sent COTP Connection Request")
+
+        # Receive Connection Confirm
+        tpkt_header = self._recv_exact(4, deadline)
+        version, reserved, length = struct.unpack(">BBH", tpkt_header)
+
+        if version != 3:
+            raise S7ConnectionError(f"Invalid TPKT version in response: {version}")
+
+        payload = self._recv_exact(length - 4, deadline)
+        self._parse_cotp_cc(payload)
+
+        logger.debug("Received COTP Connection Confirm")
+
+    def _build_tpkt(self, payload: bytes) -> bytes:
+        """
+        Build TPKT frame.
+
+        TPKT Header (4 bytes):
+        - Version (1 byte): Always 3
+        - Reserved (1 byte): Always 0
+        - Length (2 bytes): Total frame length including header
+        """
+        length = len(payload) + 4
+        if not 7 <= length <= 65535:
+            raise S7ConnectionError("Invalid TPKT length: expected 7..65535 bytes")
+        return struct.pack(">BBH", 3, 0, length) + payload
+
+    def _build_cotp_cr(self) -> bytes:
+        """
+        Build COTP Connection Request PDU.
+
+        COTP CR format:
+        - PDU Length: Length of COTP header (excluding this byte)
+        - PDU Type: 0xE0 (Connection Request)
+        - Destination Reference: 2 bytes
+        - Source Reference: 2 bytes
+        - Class/Option: 1 byte
+        - Parameters: Variable length
+        """
+        # Basic COTP CR without parameters
+        base_pdu = struct.pack(
+            ">BBHHB",
+            6,  # PDU length (header without parameters)
+            self.COTP_CR,  # PDU type
+            0x0000,  # Destination reference (0 for CR)
+            self.src_ref,  # Source reference
+            0x00,  # Class/option (Class 0, no extended formats)
+        )
+
+        # Add TSAP parameters
+        # Calling TSAP (local) - always 2 bytes
+        calling_tsap = struct.pack(">BBH", self.COTP_PARAM_CALLING_TSAP, 2, self.local_tsap)
+        # Called TSAP (remote) - can be 2-byte int or variable-length bytes (e.g. "SIMATIC-ROOT-HMI")
+        if isinstance(self.remote_tsap, bytes):
+            called_tsap = struct.pack(">BB", self.COTP_PARAM_CALLED_TSAP, len(self.remote_tsap)) + self.remote_tsap
+        else:
+            called_tsap = struct.pack(">BBH", self.COTP_PARAM_CALLED_TSAP, 2, self.remote_tsap)
+        # PDU Size parameter (ISO 8073 code, e.g. 0x0A = 1024 bytes)
+        pdu_size_param = struct.pack(">BBB", self.COTP_PARAM_PDU_SIZE, 1, self.tpdu_size)
+
+        parameters = calling_tsap + called_tsap + pdu_size_param
+
+        # Update PDU length to include parameters
+        total_length = 6 + len(parameters)
+        pdu = struct.pack(">B", total_length) + base_pdu[1:] + parameters
+
+        return pdu
+
+    def _parse_cotp_cc(self, data: bytes) -> None:
+        """
+        Parse COTP Connection Confirm PDU.
+
+        Extracts destination reference and negotiated PDU size.
+        """
+        if len(data) < 7:
+            raise S7ConnectionError("Invalid COTP CC: too short")
+
+        pdu_len, pdu_type, dst_ref, src_ref, class_opt = struct.unpack(">BBHHB", data[:7])
+
+        if pdu_type != self.COTP_CC:
+            raise S7ConnectionError(f"Expected COTP CC, got {pdu_type:#02x}")
+
+        self.dst_ref = dst_ref
+
+        # Parse parameters if present
+        if len(data) > 7:
+            self._parse_cotp_parameters(data[7:])
+
+    def _parse_cotp_parameters(self, params: bytes) -> None:
+        """Parse COTP parameters from Connection Confirm."""
+        offset = 0
+
+        while offset < len(params):
+            if offset + 2 > len(params):
+                break
+
+            param_code = params[offset]
+            param_len = params[offset + 1]
+
+            if offset + 2 + param_len > len(params):
+                break
+
+            param_data = params[offset + 2 : offset + 2 + param_len]
+
+            if param_code == self.COTP_PARAM_PDU_SIZE:
+                # PDU Size parameter
+                if param_len == 1:
+                    # ISO 8073 code: size = 2^code, valid range 7-13
+                    exponent = param_data[0]
+                    if 7 <= exponent <= 13:
+                        self.pdu_size = 1 << exponent
+                    else:
+                        logger.warning(f"Invalid COTP PDU size exponent {exponent}, using default")
+                elif param_len == 2:
+                    # Raw 2-byte value
+                    raw = struct.unpack(">H", param_data)[0]
+                    if 128 <= raw <= 8192:
+                        self.pdu_size = raw
+                    else:
+                        logger.warning(f"Invalid COTP PDU size {raw}, using default")
+                logger.debug(f"Negotiated PDU size: {self.pdu_size}")
+            else:
+                logger.debug(f"Unsupported COTP parameter: code={param_code:#04x}, length={param_len}")
+
+            offset += 2 + param_len
+
+    def _build_cotp_dt(self, data: bytes) -> bytes:
+        """
+        Build COTP Data Transfer PDU.
+
+        COTP DT format:
+        - PDU Length: 2 (fixed for DT)
+        - PDU Type: 0xF0 (Data Transfer)
+        - EOT + Number: 0x80 (End of TSDU, sequence number 0)
+        - Data: Variable length
+        """
+        header = struct.pack(">BBB", 2, self.COTP_DT, 0x80)
+        return header + data
+
+    def _parse_cotp_data(self, cotp_pdu: bytes) -> bytes:
+        """
+        Parse COTP Data Transfer PDU and extract S7 data.
+        """
+        if len(cotp_pdu) < 3:
+            raise S7ConnectionError("Invalid COTP DT: too short")
+
+        pdu_len, pdu_type, eot_num = struct.unpack(">BBB", cotp_pdu[:3])
+
+        if pdu_len != 2:
+            raise S7ConnectionError("Invalid COTP DT header length")
+        if eot_num & 0x7F:
+            raise S7ConnectionError("Invalid Class 0 COTP TPDU number")
+
+        if pdu_type != self.COTP_DT:
+            raise S7ConnectionError(f"Expected COTP DT, got {pdu_type:#02x}")
+
+        return cotp_pdu[3:]  # Return data portion
+
+    def _send_cotp_disconnect(self) -> None:
+        """Send COTP Disconnect Request."""
+        if self.socket is None:
+            return  # Nothing to disconnect
+
+        dr_pdu = struct.pack(
+            ">BBHHBB",
+            6,  # PDU length
+            self.COTP_DR,  # PDU type
+            self.dst_ref,  # Destination reference
+            self.src_ref,  # Source reference
+            0x00,  # Reason (normal disconnect)
+            0x00,  # Additional info
+        )
+
+        tpkt_frame = self._build_tpkt(dr_pdu)
+        try:
+            self.socket.sendall(tpkt_frame)
+        except socket.error:
+            pass  # Ignore errors during disconnect
+
+    def _recv_exact(self, size: int, deadline: Optional[float] = None) -> bytes:
+        """
+        Receive exactly the specified number of bytes.
+
+        Args:
+            size: Number of bytes to receive
+            deadline: ``time.monotonic()`` value by which all of them must have
+                arrived, or ``None`` to bound each read by the socket timeout.
+
+        Returns:
+            Received data
+
+        Raises:
+            S7ConnectionError: If connection is lost
+            S7TimeoutError: If timeout occurs
+        """
+        if self.socket is None:
+            raise S7ConnectionError("Socket not initialized")
+
+        data = bytearray()
+
+        while len(data) < size:
+            try:
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise socket.timeout("timed out")
+                    self.socket.settimeout(left)
+                chunk = self.socket.recv(size - len(data))
+                if not chunk:
+                    self.connected = False
+                    raise S7ConnectionError("Connection closed by peer")
+                data.extend(chunk)
+            except socket.timeout:
+                raise S7TimeoutError("Receive timeout")
+            except socket.error as e:
+                self.connected = False
+                raise S7ConnectionError(f"Receive error: {e}")
+
+        return bytes(data)
+
+    def data_available(self, timeout: float = 0.0) -> bool:
+        """Check if data is available to read without blocking.
+
+        Uses ``select()`` to poll the socket for readable data.
+
+        Args:
+            timeout: How long to wait in seconds (0.0 = immediate poll).
+
+        Returns:
+            True if data is available on the socket.
+        """
+        if not self.connected or self.socket is None:
+            return False
+        readable, _, _ = select.select([self.socket], [], [], timeout)
+        return bool(readable)
+
+    def __enter__(self) -> "ISOTCPConnection":
+        """Context manager entry."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        """Context manager exit."""
+        self.disconnect()
